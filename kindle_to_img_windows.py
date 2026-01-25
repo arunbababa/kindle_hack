@@ -87,49 +87,106 @@ def find_content_boundaries(img):
     lft = cmps(img, range(l_margin, img.shape[1]-r_margin))
     rht = cmps(img, reversed(range(l_margin, img.shape[1]-r_margin)))
     return lft, rht
-def capture_and_save_pages(lft, rht, title):
+def ensure_kindle_focus(hwnd):
+    """
+    Kindleウィンドウにフォーカスを戻す
+    Args:
+        hwnd: ウィンドウハンドル
+    """
+    SetForegroundWindow = windll.user32.SetForegroundWindow
+    SetForegroundWindow(hwnd)
+    time.sleep(0.2)  # フォーカスが確実に移るまで待機
+
+def capture_window(hwnd):
+    """
+    Kindleウィンドウの領域だけをキャプチャ
+    Args:
+        hwnd: ウィンドウハンドル
+    Returns:
+        PIL Image: キャプチャした画像
+    """
+    GetWindowRect = windll.user32.GetWindowRect
+    rect = RECT()
+    GetWindowRect(hwnd, pointer(rect))
+    # ウィンドウの領域を取得
+    left = rect.left
+    top = rect.top
+    right = rect.right
+    bottom = rect.bottom
+    # ウィンドウの領域だけをキャプチャ
+    bbox = (left, top, right, bottom)
+    return ImageGrab.grab(bbox)
+
+def capture_and_save_pages(lft, rht, title, hwnd):
     """
     ページをキャプチャして保存
     Args:
         lft: 左端の位置
         rht: 右端の位置
         title: 保存時のタイトル
+        hwnd: Kindleウィンドウのハンドル
     Returns:
         page - 1: 保存したページ数
     """
-    # 画面サイズ取得と初期化
-    sc_h, _ = get_screen_size()
-    old = np.zeros((sc_h, rht-lft, 3), np.uint8)
+    # 初期化
+    old = None
     page = 1
     # 保存先フォルダの設定
     cd = os.getcwd()
     os.mkdir(osp.join(base_save_folder, title))
     os.chdir(osp.join(base_save_folder, title))
+    
+    # Kindleウィンドウにフォーカスを戻す
+    ensure_kindle_focus(hwnd)
+    
+    # 最初のページを取得
+    s = capture_window(hwnd)
+    s = np.array(s)
+    ss = cv2.cvtColor(s, cv2.COLOR_RGB2BGR)
+    ss = ss[:, lft: rht]
+    old = ss.copy()
+    
     while True:
         # ファイル名設定と時間計測開始
         filename = f"{page:03d}.png"
         start = time.perf_counter()
-        while True:
-            # ページめくり後の待機
+        
+        # 現在のページを保存
+        cv2.imwrite(filename, ss)
+        print(f'Page: {page}, {ss.shape}, {time.perf_counter() - start:.2f} sec')
+        
+        # Kindleウィンドウにフォーカスを戻す（キー入力前に確実にフォーカスがあるように）
+        ensure_kindle_focus(hwnd)
+        
+        # 次のページへ進む
+        pag.press(page_change_key)
+        time.sleep(waitsec * 2)  # ページめくりの待機時間を少し長く
+        
+        # ページが変わったか確認
+        retry_count = 0
+        max_retries = 50  # 最大50回リトライ（約7.5秒）
+        while retry_count < max_retries:
             time.sleep(waitsec)
-            # スクリーンショット取得と処理
-            s = ImageGrab.grab()
+            # Kindleウィンドウにフォーカスを戻す（スクリーンショット前に確実にフォーカスがあるように）
+            ensure_kindle_focus(hwnd)
+            # スクリーンショット取得と処理（ウィンドウ領域のみ）
+            s = capture_window(hwnd)
             s = np.array(s)
             ss = cv2.cvtColor(s, cv2.COLOR_RGB2BGR)
             ss = ss[:, lft: rht]
             # ページめくり完了を確認
             if not np.array_equal(old, ss):
                 break
-            # タイムアウト処理
-            if time.perf_counter() - start > 5.0:
-                os.chdir(cd)
-                return page - 1
-        # 画像保存と次ページへ
-        cv2.imwrite(filename, ss)
-        old = ss
-        print(f'Page: {page}, {ss.shape}, {time.perf_counter() - start:.2f} sec')
+            retry_count += 1
+        
+        # タイムアウト処理（ページが変わらなかった場合）
+        if retry_count >= max_retries:
+            os.chdir(cd)
+            return page
+        
+        # 次のページの準備
+        old = ss.copy()
         page += 1
-        pag.keyDown(page_change_key)
 def main():
     """メイン処理"""
     global base_save_folder
@@ -150,13 +207,16 @@ def main():
     if not base_save_folder:
         messagebox.showerror("エラー", "保存先フォルダが選択されていません")
         return
-    # 初期画像を取得して境界を検出
-    img = ImageGrab.grab()
+    # ダイアログ表示後、Kindleウィンドウにフォーカスを戻す
+    ensure_kindle_focus(hwnd)
+    time.sleep(0.5)  # フォーカスが確実に移るまで待機
+    # 初期画像を取得して境界を検出（ウィンドウ領域のみ）
+    img = capture_window(hwnd)
     img = np.array(img)
     imp = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
     lft, rht = find_content_boundaries(imp)
     # キャプチャを実行
-    total_pages = capture_and_save_pages(lft, rht, title)
+    total_pages = capture_and_save_pages(lft, rht, title, hwnd)
     # 完了メッセージを表示
     messagebox.showinfo("完了", 
                        f"スクリーンショットの撮影が終了しました。\n"

@@ -30,7 +30,18 @@ cd kindle-to-pdf
 **Windows:**
 ```powershell
 python -m venv venv
-.\venv\Scripts\Activate
+.\venv\Scripts\Activate.ps1
+```
+
+実行ポリシーエラーが出る場合は：
+```powershell
+Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope Process
+.\venv\Scripts\Activate.ps1
+```
+
+または、バッチファイル経由で：
+```powershell
+.\venv\Scripts\activate.bat
 ```
 ※ WSLをご利用中の方は後続のmacOSでのやり方で大丈夫です
 
