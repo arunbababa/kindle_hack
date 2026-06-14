@@ -2,3 +2,4 @@ pyautogui
 Pillow
 opencv-python
 reportlab
+pyobjc-framework-Quartz; sys_platform == "darwin"
