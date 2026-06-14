@@ -1,202 +1,360 @@
+import argparse
+import datetime
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, simpledialog
 
-# 必要なライブラリのインポート
-import pyautogui as pag
-import os, os.path as osp
-import datetime, time
-from PIL import ImageGrab
-from tkinter import messagebox, simpledialog, filedialog
 import cv2
 import numpy as np
-import subprocess
+import pyautogui as pag
+from PIL import Image
+from Quartz import (
+    CGPreflightScreenCaptureAccess,
+    CGRequestScreenCaptureAccess,
+    CGWindowListCopyWindowInfo,
+    kCGNullWindowID,
+    kCGWindowListOptionOnScreenOnly,
+)
 
-# グローバル変数の設定
-kindle_window_title = 'Kindle'  # Kindle for Macのウィンドウタイトル
-page_change_key = 'right'      # 次のページへ移動するキー
-kindle_fullscreen_wait = 5     # フルスクリーン後の待機時間(秒)
-l_margin = 1                   # 左側マージン
-r_margin = 1                   # 右側マージン
-waitsec = 0.15                 # キー押下後の待機時間(秒)
+from pdf_converter import PDFConversionError, create_pdf_from_images
+
+
+KINDLE_BUNDLE_ID = "com.amazon.Lassen"
+PAGE_CHANGE_KEY = "right"
+KINDLE_FULLSCREEN_WAIT = 5
+PAGE_CHANGE_WAIT = 0.15
+PAGE_CHANGE_TIMEOUT = 5.0
+
+
+class CaptureError(RuntimeError):
+    """Kindle capture workflow failed."""
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        description="Capture a Kindle book on macOS and create a PDF."
+    )
+    parser.add_argument("--title", help="PDF title. A dialog opens when omitted.")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help="Output directory. A folder dialog opens when omitted.",
+    )
+    parser.add_argument(
+        "--max-pages",
+        type=int,
+        help="Stop after this many pages. Useful for a short smoke test.",
+    )
+    parser.add_argument(
+        "--keep-images",
+        action="store_true",
+        help="Keep captured PNG files after successful PDF creation.",
+    )
+    args = parser.parse_args()
+    if args.max_pages is not None and args.max_pages < 1:
+        parser.error("--max-pages must be at least 1")
+    return args
+
 
 def find_kindle_window():
-    """
-    Kindleウィンドウを検索してウィンドウ情報を返す関数（macOS用）
-    Returns:
-        window_info: ウィンドウ情報の辞書。見つからない場合はNone
-    """
+    """Return metadata for the visible Kindle window."""
     try:
-        # AppleScriptでウィンドウを検索
-        script = f'''
-        tell application "System Events"
-            set appList to every application process whose name contains "Kindle"
-            repeat with appProc in appList
-                set windowList to every window of appProc
-                repeat with win in windowList
-                    set winTitle to name of win
-                    if winTitle contains "{kindle_window_title}" then
-                        return {{winTitle, name of appProc}}
-                    end if
-                end repeat
-            end repeat
-        end tell
-        return {{"", ""}}
-        '''
-        result = subprocess.run(
-            ['osascript', '-e', script],
+        subprocess.run(
+            [
+                "osascript",
+                "-e",
+                f'tell application id "{KINDLE_BUNDLE_ID}" to activate',
+            ],
             capture_output=True,
             text=True,
-            check=True
+            check=True,
         )
-        output = result.stdout.strip()
-        if output and output != '{"", ""}':
-            # ウィンドウが見つかった場合
-            return {'title': output.split(',')[0].strip(), 'app': output.split(',')[1].strip()}
-    except subprocess.CalledProcessError:
-        pass
-    except Exception as e:
-        print(f"ウィンドウ検索エラー: {e}")
+        time.sleep(1)
+    except subprocess.CalledProcessError as exc:
+        detail = exc.stderr.strip() or str(exc)
+        raise CaptureError(
+            f"Amazon Kindleを起動できませんでした: {detail}"
+        ) from exc
+
+    windows = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionOnScreenOnly,
+        kCGNullWindowID,
+    )
+    for window in windows:
+        if window.get("kCGWindowOwnerName") != "Kindle":
+            continue
+        if window.get("kCGWindowLayer") != 0:
+            continue
+
+        window_id = window.get("kCGWindowNumber")
+        bounds = window.get("kCGWindowBounds")
+        if not window_id or not bounds:
+            continue
+
+        return {
+            "app": "Kindle",
+            "title": window.get("kCGWindowName") or "Kindle",
+            "bundle_id": KINDLE_BUNDLE_ID,
+            "window_id": int(window_id),
+            "bounds": {
+                "x": int(bounds["X"]),
+                "y": int(bounds["Y"]),
+                "width": int(bounds["Width"]),
+                "height": int(bounds["Height"]),
+            },
+        }
     return None
 
+
 def setup_kindle_window(window_info):
-    """
-    Kindleウィンドウを前面に表示しフォーカスを設定（macOS用）
-    Args:
-        window_info: ウィンドウ情報の辞書
-    """
+    """Activate Kindle and move keyboard focus to its window."""
+    app_name = window_info["app"]
+    bundle_id = window_info["bundle_id"]
+    script = f'''
+    tell application id "{bundle_id}" to activate
+    tell application "System Events"
+        tell process "{app_name}"
+            set frontmost to true
+        end tell
+    end tell
+    '''
     try:
-        app_name = window_info.get('app', 'Kindle')
-        # AppleScriptでウィンドウをアクティベート
-        script = f'''
-        tell application "{app_name}"
-            activate
-        end tell
-        tell application "System Events"
-            tell process "{app_name}"
-                set frontmost to true
-            end tell
-        end tell
-        '''
-        subprocess.run(['osascript', '-e', script], check=True)
+        subprocess.run(["osascript", "-e", script], check=True)
         time.sleep(1)
-        
-        # ウィンドウをクリックしてフォーカスを確実に設定
-        # macOSでは左上の位置をクリック
-        pag.moveTo(60, 10)
+        bounds = window_info["bounds"]
+        focus_x = bounds["x"] + bounds["width"] // 2
+        focus_y = bounds["y"] + bounds["height"] // 2
+        pag.moveTo(focus_x, focus_y)
         pag.click()
         time.sleep(1)
-    except Exception as e:
-        print(f"ウィンドウ設定エラー: {e}")
+    except (OSError, subprocess.CalledProcessError) as exc:
+        raise CaptureError(
+            "Kindleを前面にできませんでした。Terminalのアクセシビリティ権限を"
+            "確認してください。"
+        ) from exc
 
-def get_screen_size():
-    """画面サイズを取得"""
-    return pag.size()
 
-def get_title():
-    """
-    保存用のタイトルを取得
-    空の場合は現在時刻を使用
-    """
-    default_title = str(datetime.datetime.now().strftime("%Y%m%d%H%M%S"))
-    tt = simpledialog.askstring('タイトルを入力','タイトルを入力して下さい(空白の場合現在の時刻)')
-    return tt if tt != '' else default_title
+def ensure_screen_capture_permission():
+    """Return whether macOS allows the current process to capture the screen."""
+    if CGPreflightScreenCaptureAccess():
+        return True
+    CGRequestScreenCaptureAccess()
+    return False
 
-def get_save_folder():
-    """保存先フォルダを選択"""
-    return filedialog.askdirectory(title='保存するフォルダを選択してください')
 
-def find_content_boundaries(img):
-    """
-    画像内のコンテンツ境界を検出
-    Args:
-        img: 画像データ（NumPy配列）
-    Returns:
-        lft: 左端の位置
-        rht: 右端の位置
-    """
-    def cmps(img, rng):
-        """ピクセルの色を比較して境界を検出"""
-        for i in rng:
-            if np.all(img[20][i] != img[19][0]):
-                return i
-    lft = cmps(img, range(l_margin, img.shape[1]-r_margin))
-    rht = cmps(img, reversed(range(l_margin, img.shape[1]-r_margin)))
-    return lft, rht
+def sanitize_title(title):
+    """Create a filesystem-safe title without changing normal Japanese text."""
+    cleaned = re.sub(r'[\x00-\x1f/:\\]', "_", title.strip())
+    cleaned = cleaned.strip(" .")
+    return cleaned or datetime.datetime.now().strftime("%Y%m%d%H%M%S")
 
-def capture_and_save_pages(lft, rht, title):
-    """
-    ページをキャプチャして保存
-    Args:
-        lft: 左端の位置
-        rht: 右端の位置
-        title: 保存時のタイトル
-    Returns:
-        page - 1: 保存したページ数
-    """
-    # 画面サイズ取得と初期化
-    sc_h, _ = get_screen_size()
-    old = np.zeros((sc_h, rht-lft, 3), np.uint8)
-    page = 1
-    # 保存先フォルダの設定
-    cd = os.getcwd()
-    os.mkdir(osp.join(base_save_folder, title))
-    os.chdir(osp.join(base_save_folder, title))
+
+def grab_kindle_window(window_id):
+    """Capture only the Kindle window, excluding the desktop and notifications."""
+    with tempfile.NamedTemporaryFile(suffix=".png") as screenshot:
+        try:
+            subprocess.run(
+                [
+                    "screencapture",
+                    "-x",
+                    "-o",
+                    "-l",
+                    str(window_id),
+                    screenshot.name,
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            with Image.open(screenshot.name) as image:
+                rgb_image = image.convert("RGB")
+                return cv2.cvtColor(np.array(rgb_image), cv2.COLOR_RGB2BGR)
+        except (OSError, subprocess.CalledProcessError) as exc:
+            detail = getattr(exc, "stderr", "") or str(exc)
+            raise CaptureError(
+                "Kindleウィンドウを取得できませんでした。"
+                f"Terminalの画面収録権限を確認してください。\n{detail}"
+            ) from exc
+        except Exception as exc:
+            raise CaptureError(
+                "Kindleウィンドウの画像を読み込めませんでした。"
+            ) from exc
+
+
+def capture_pages(image_dir, window_id, max_pages=None):
+    """Capture pages until Kindle stops changing or max_pages is reached."""
+    try:
+        initial_page = grab_kindle_window(window_id)
+    except CaptureError:
+        raise
+    except Exception as exc:
+        raise CaptureError(
+            "Kindleの最初のページを取得できませんでした。"
+        ) from exc
+
+    image_dir.mkdir(parents=True, exist_ok=False)
+    previous_page = None
+    page_number = 1
+    current_page = initial_page
+
     while True:
-        # ファイル名設定と時間計測開始
-        filename = f"{page:03d}.png"
-        start = time.perf_counter()
-        while True:
-            # ページめくり後の待機
-            time.sleep(waitsec)
-            # スクリーンショット取得と処理
-            s = ImageGrab.grab()
-            s = np.array(s)
-            ss = cv2.cvtColor(s, cv2.COLOR_RGB2BGR)
-            ss = ss[:, lft: rht]
-            # ページめくり完了を確認
-            if not np.array_equal(old, ss):
-                break
-            # タイムアウト処理
-            if time.perf_counter() - start > 5.0:
-                os.chdir(cd)
-                return page - 1
-        # 画像保存と次ページへ
-        cv2.imwrite(filename, ss)
-        old = ss
-        print(f'Page: {page}, {ss.shape}, {time.perf_counter() - start:.2f} sec')
-        page += 1
-        pag.keyDown(page_change_key)
+        started_at = time.perf_counter()
+        if previous_page is not None:
+            while True:
+                time.sleep(PAGE_CHANGE_WAIT)
+                current_page = grab_kindle_window(window_id)
+                if not np.array_equal(previous_page, current_page):
+                    break
+                if time.perf_counter() - started_at > PAGE_CHANGE_TIMEOUT:
+                    return page_number - 1
+
+        image_path = image_dir / f"{page_number:03d}.png"
+        if not cv2.imwrite(str(image_path), current_page):
+            raise CaptureError(f"画像を保存できませんでした: {image_path}")
+
+        print(
+            f"Page: {page_number}, {current_page.shape}, "
+            f"{time.perf_counter() - started_at:.2f} sec"
+        )
+        previous_page = current_page.copy()
+
+        if max_pages is not None and page_number >= max_pages:
+            return page_number
+
+        pag.press(PAGE_CHANGE_KEY)
+        page_number += 1
+
+
+def create_output_paths(output_dir, title):
+    output_dir.mkdir(parents=True, exist_ok=True)
+    pdf_path = output_dir / f"{title}.pdf"
+    image_dir = Path(
+        tempfile.mkdtemp(prefix=f".{title}.images-", dir=output_dir)
+    )
+    image_dir.rmdir()
+    return pdf_path, image_dir
+
+
+def capture_to_pdf(title, output_dir, max_pages=None, keep_images=False):
+    """Run the complete workflow and delete source images only after success."""
+    title = sanitize_title(title)
+    output_dir = output_dir.expanduser().resolve()
+    pdf_path, image_dir = create_output_paths(output_dir, title)
+
+    try:
+        window_info = find_kindle_window()
+        if window_info is None:
+            raise CaptureError(
+                "開いているKindleの読書ウィンドウが見つかりません。"
+                "Amazon Kindleで本を開いてから再実行してください。"
+            )
+
+        setup_kindle_window(window_info)
+        time.sleep(KINDLE_FULLSCREEN_WAIT)
+
+        page_count = capture_pages(
+            image_dir,
+            window_info["window_id"],
+            max_pages=max_pages,
+        )
+        if page_count < 1:
+            raise CaptureError("1ページもキャプチャできませんでした。")
+
+        create_pdf_from_images(image_dir, pdf_path)
+        if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+            raise PDFConversionError("生成したPDFを検証できませんでした。")
+    except Exception as exc:
+        if image_dir.exists():
+            has_captured_images = any(image_dir.iterdir())
+            if has_captured_images:
+                raise CaptureError(
+                    f"{exc}\nキャプチャ済み画像は次の場所に保持しました:\n"
+                    f"{image_dir}"
+                ) from exc
+            image_dir.rmdir()
+        raise
+
+    if not keep_images:
+        shutil.rmtree(image_dir)
+
+    return pdf_path, image_dir if keep_images else None, page_count
+
+
+def prompt_title(root):
+    default_title = datetime.datetime.now().strftime("%Y%m%d%H%M%S")
+    title = simpledialog.askstring(
+        "タイトルを入力",
+        "PDFのタイトルを入力してください",
+        initialvalue=default_title,
+        parent=root,
+    )
+    return title
+
+
+def prompt_output_dir(root):
+    selected = filedialog.askdirectory(
+        title="PDFの保存先フォルダを選択してください",
+        parent=root,
+    )
+    return Path(selected) if selected else None
+
 
 def main():
-    """メイン処理"""
-    global base_save_folder
-    # Kindleウィンドウを探索
-    window_info = find_kindle_window()
-    if window_info is None:
-        messagebox.showerror("エラー", "Kindleが見つかりません")
-        return
-    # ウィンドウの設定
-    setup_kindle_window(window_info)
-    # 画面サイズを取得してマウス移動
-    sc_w, sc_h = get_screen_size()
-    pag.moveTo(sc_w - 200, sc_h - 1)
-    time.sleep(kindle_fullscreen_wait)
-    # タイトルと保存先の取得
-    title = get_title()
-    base_save_folder = get_save_folder()
-    if not base_save_folder:
-        messagebox.showerror("エラー", "保存先フォルダが選択されていません")
-        return
-    # 初期画像を取得して境界を検出
-    img = ImageGrab.grab()
-    img = np.array(img)
-    imp = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
-    lft, rht = find_content_boundaries(imp)
-    # キャプチャを実行
-    total_pages = capture_and_save_pages(lft, rht, title)
-    # 完了メッセージを表示
-    messagebox.showinfo("完了", 
-                       f"スクリーンショットの撮影が終了しました。\n"
-                       f"合計 {total_pages} ページを保存しました。")
+    args = parse_args()
+    root = tk.Tk()
+    root.withdraw()
+
+    try:
+        if not ensure_screen_capture_permission():
+            messagebox.showerror(
+                "画面収録の権限が必要です",
+                "システム設定 > プライバシーとセキュリティ > 画面収録 で"
+                "Terminalを許可してください。\n\n"
+                "設定後はTerminalを完全に終了して開き直し、再実行してください。",
+                parent=root,
+            )
+            return 1
+
+        title = args.title if args.title is not None else prompt_title(root)
+        if title is None:
+            return 0
+
+        output_dir = args.output if args.output is not None else prompt_output_dir(root)
+        if output_dir is None:
+            return 0
+
+        safe_title = sanitize_title(title)
+        pdf_path = output_dir.expanduser() / f"{safe_title}.pdf"
+        if pdf_path.exists() and not messagebox.askyesno(
+            "上書き確認",
+            f"次のPDFを上書きしますか？\n{pdf_path}",
+            parent=root,
+        ):
+            return 0
+
+        created_pdf, image_dir, page_count = capture_to_pdf(
+            title,
+            output_dir,
+            max_pages=args.max_pages,
+            keep_images=args.keep_images,
+        )
+        detail = f"{page_count}ページを保存しました。\n\n{created_pdf}"
+        if image_dir is not None:
+            detail += f"\n\n元画像:\n{image_dir}"
+        messagebox.showinfo("完了", detail, parent=root)
+        return 0
+    except (CaptureError, PDFConversionError, OSError) as exc:
+        messagebox.showerror("処理に失敗しました", str(exc), parent=root)
+        return 1
+    finally:
+        root.destroy()
+
 
 if __name__ == "__main__":
-    main()
-
+    raise SystemExit(main())
