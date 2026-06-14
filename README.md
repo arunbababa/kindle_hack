@@ -120,6 +120,7 @@ kindle-capture --title smoke-test --output /tmp/kindle-test --max-pages 2 --keep
 - `--keep-images`: PDF成功後も元画像を保持
 - 通常実行では元画像を削除
 - PDF化に失敗した場合は元画像を削除せず、保存場所をエラーに表示
+- 同じ保存先・同じタイトルで再実行して成功した場合、過去の失敗時に残った画像も削除
 
 ### 既存画像をPDFに変換
 

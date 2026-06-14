@@ -241,6 +241,16 @@ def create_output_paths(output_dir, title):
     return pdf_path, image_dir
 
 
+def cleanup_capture_directories(output_dir, title, preserve=None):
+    """Remove staging directories from current and previous runs for a title."""
+    prefix = f".{title}.images-"
+    for path in output_dir.iterdir():
+        if not path.name.startswith(prefix) or path == preserve:
+            continue
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+
+
 def capture_to_pdf(title, output_dir, max_pages=None, keep_images=False):
     """Run the complete workflow and delete source images only after success."""
     title = sanitize_title(title)
@@ -280,8 +290,11 @@ def capture_to_pdf(title, output_dir, max_pages=None, keep_images=False):
             image_dir.rmdir()
         raise
 
-    if not keep_images:
-        shutil.rmtree(image_dir)
+    cleanup_capture_directories(
+        output_dir,
+        title,
+        preserve=image_dir if keep_images else None,
+    )
 
     return pdf_path, image_dir if keep_images else None, page_count
 

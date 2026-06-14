@@ -104,6 +104,86 @@ class CaptureWorkflowTest(unittest.TestCase):
             "bounds": {"x": 0, "y": 0, "width": 100, "height": 100},
         },
     )
+    def test_success_removes_images_from_previous_failed_run(
+        self,
+        _find_window,
+        _setup_window,
+        _sleep,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            previous_failure = output_dir / ".Test Book.images-previous"
+            previous_failure.mkdir()
+            Image.new("RGB", (120, 180), "black").save(
+                previous_failure / "001.png"
+            )
+            other_title = output_dir / ".Other Book.images-previous"
+            other_title.mkdir()
+
+            with mock.patch.object(
+                kindle_to_img_mac,
+                "capture_pages",
+                side_effect=self._write_one_image,
+            ):
+                kindle_to_img_mac.capture_to_pdf("Test Book", output_dir)
+
+            self.assertFalse(previous_failure.exists())
+            self.assertTrue(other_title.exists())
+
+    @mock.patch.object(kindle_to_img_mac.time, "sleep")
+    @mock.patch.object(kindle_to_img_mac, "setup_kindle_window")
+    @mock.patch.object(
+        kindle_to_img_mac,
+        "find_kindle_window",
+        return_value={
+            "app": "Kindle",
+            "title": "Kindle",
+            "bundle_id": kindle_to_img_mac.KINDLE_BUNDLE_ID,
+            "window_id": 123,
+            "bounds": {"x": 0, "y": 0, "width": 100, "height": 100},
+        },
+    )
+    def test_keep_images_preserves_current_run_but_removes_previous_runs(
+        self,
+        _find_window,
+        _setup_window,
+        _sleep,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            output_dir = Path(tmp)
+            previous_failure = output_dir / ".Test Book.images-previous"
+            previous_failure.mkdir()
+
+            with mock.patch.object(
+                kindle_to_img_mac,
+                "capture_pages",
+                side_effect=self._write_one_image,
+            ):
+                _pdf_path, image_dir, _page_count = (
+                    kindle_to_img_mac.capture_to_pdf(
+                        "Test Book",
+                        output_dir,
+                        keep_images=True,
+                    )
+                )
+
+            self.assertFalse(previous_failure.exists())
+            self.assertIsNotNone(image_dir)
+            self.assertTrue(image_dir.exists())
+
+    @mock.patch.object(kindle_to_img_mac.time, "sleep")
+    @mock.patch.object(kindle_to_img_mac, "setup_kindle_window")
+    @mock.patch.object(
+        kindle_to_img_mac,
+        "find_kindle_window",
+        return_value={
+            "app": "Kindle",
+            "title": "Kindle",
+            "bundle_id": kindle_to_img_mac.KINDLE_BUNDLE_ID,
+            "window_id": 123,
+            "bounds": {"x": 0, "y": 0, "width": 100, "height": 100},
+        },
+    )
     def test_keeps_images_when_pdf_conversion_fails(
         self,
         _find_window,
